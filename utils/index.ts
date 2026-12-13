@@ -1,4 +1,4 @@
-import {$fetch} from 'ofetch';
+import {$fetch, FetchError} from 'ofetch';
 
 export interface FAANotamsResponse {
     status: 'Success';
@@ -62,9 +62,10 @@ export interface VatsimAirportDataNotam {
     lastUpdated?: string;
 }
 
-let token = '';
-let expire = 0;
-let tokenRequest: Promise<void> | undefined;
+type FaaToken = { value: string; expiresAt: number };
+
+let token: FaaToken | undefined;
+let tokenRequest: Promise<FaaToken> | undefined;
 let requestQueue = Promise.resolve();
 let nextRequestAt = 0;
 const notamCache = new Map<string, { expiresAt: number; data: VatsimAirportDataNotam[] }>();
@@ -81,6 +82,30 @@ async function faaFetch<T>(url: string, options: Parameters<typeof $fetch<T>>[1]
     return request;
 }
 
+function getFaaToken(clientId: string, clientSecret: string): Promise<FaaToken> {
+    if (tokenRequest) return tokenRequest;
+    if (token && token.expiresAt > Date.now()) return Promise.resolve(token);
+
+    tokenRequest = faaFetch<{
+        access_token: string;
+        expires_in: string;
+    }>('https://api-nms.aim.faa.gov/v1/auth/token', {
+        method: 'POST',
+        body: new URLSearchParams({ grant_type: 'client_credentials' }),
+        headers: {
+            Authorization: `Basic ${btoa(`${clientId}:${clientSecret}`)}`,
+        },
+    }).then(response => {
+        token = {
+            value: response.access_token,
+            expiresAt: Date.now() + 1_000 * (Number(response.expires_in) - 5),
+        };
+        return token;
+    }).finally(() => { tokenRequest = undefined; });
+
+    return tokenRequest;
+}
+
 export async function getAirportNotams(icao: string): Promise<VatsimAirportDataNotam[]> {
     if (typeof icao !== 'string' || !/^[A-Z0-9]{4}$/i.test(icao)) return [];
     icao = icao.toUpperCase();
@@ -93,29 +118,6 @@ export async function getAirportNotams(icao: string): Promise<VatsimAirportDataN
 
     if (!clientId || !clientSecret) return [];
 
-    if (!token || expire < Date.now()) {
-        if (!tokenRequest) {
-            tokenRequest = (async () => {
-        const params = new URLSearchParams();
-        params.set('grant_type', 'client_credentials');
-
-        const faaTokenRequest = await faaFetch<{
-            access_token: string;
-            expires_in: string;
-        }>('https://api-nms.aim.faa.gov/v1/auth/token', {
-            method: 'POST',
-            body: params,
-            headers: {
-                Authorization: `Basic ${btoa(`${clientId}:${clientSecret}`)}`,
-            },
-        });
-        token = faaTokenRequest.access_token;
-        expire = Date.now() + (1000 * (Number(faaTokenRequest.expires_in) - 5));
-            })().finally(() => { tokenRequest = undefined; });
-        }
-        await tokenRequest;
-    }
-
     const notams: VatsimAirportDataNotam[] = [];
     const notamsText: string[] = [];
 
@@ -123,12 +125,22 @@ export async function getAirportNotams(icao: string): Promise<VatsimAirportDataN
     url.searchParams.set('nmsResponseFormat', 'geoJson');
     url.searchParams.set('location', icao);
 
-    const data = await faaFetch<FAANotamsResponse>(url.toString(), {
+    const fetchNotams = (requestToken: FaaToken) => faaFetch<FAANotamsResponse>(url.toString(), {
         headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${requestToken.value}`,
             nmsResponseFormat: 'GEOJSON',
         },
     });
+
+    const requestToken = await getFaaToken(clientId, clientSecret);
+    let data: FAANotamsResponse;
+    try {
+        data = await fetchNotams(requestToken);
+    } catch (error) {
+        if (!(error instanceof FetchError) || error.status !== 401) throw error;
+        if (token === requestToken) token = undefined;
+        data = await fetchNotams(await getFaaToken(clientId, clientSecret));
+    }
 
     if (!Array.isArray(data?.data?.geojson)) return [];
 
